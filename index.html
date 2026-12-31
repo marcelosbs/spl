@@ -185,5 +185,35 @@ $('cal').oninput = () => { $('calv').textContent = $('cal').value; reset(); };
 $('aw').onchange = () => { $('unit').textContent = $('aw').checked ? 'dBA' : 'dB'; reset(); };
 reset();
 </script>
+  <script>
+$('freq').parentElement.insertAdjacentHTML('afterend', `
+<div class="card" style="margin-top:8px">
+  <small>Frequência nos últimos</small>
+  <select id="win"><option value="3">3 s</option>
+  <option value="5" selected>5 s</option><option value="10">10 s</option></select>
+  <div>Média: <b id="favg">--</b></div>
+  <div>Mediana: <b id="fmed">--</b></div>
+</div>`);
+
+let freqs = [];
+const baseMeasure = measure;
+measure = function () {
+  baseMeasure();
+  const now = performance.now();
+  const f = parseFloat($('freq').textContent);
+  if (Number.isFinite(f)) freqs.push({ t: now, f });
+  freqs = freqs.filter(s => now - s.t <= 10000);
+  const v = freqs.filter(s => now - s.t <= $('win').value * 1000)
+    .map(s => s.f).sort((a, b) => a - b);
+  const m = Math.floor(v.length / 2);
+  $('favg').textContent = v.length
+    ? (v.reduce((a, b) => a + b, 0) / v.length).toFixed(1) + ' Hz' : '--';
+  $('fmed').textContent = v.length
+    ? (v.length % 2 ? v[m] : (v[m-1] + v[m]) / 2).toFixed(1) + ' Hz' : '--';
+};
+$('reset').addEventListener('click', () => {
+  freqs = []; $('favg').textContent = $('fmed').textContent = '--';
+});
+  </script>
 </body>
 </html>
