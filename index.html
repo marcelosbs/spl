@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Medidor de Som</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0 auto;padding:12px;max-width:720px}
+  .big{font-size:3.5rem;font-weight:700;text-align:center}
+  .row{display:flex;gap:8px;margin:8px 0}
+  .card{flex:1;background:#1e1e1e;border-radius:8px;padding:8px;text-align:center}
+  button{flex:1;padding:12px;border:0;border-radius:8px;font-size:1rem;background:#2d6cdf;color:#fff}
+  button:disabled{opacity:.4}
+  canvas{width:100%;height:200px;background:#1e1e1e;border-radius:8px}
+  input[type=range]{width:100%}
+  small{color:#999}
+</style>
+</head>
+<body>
+<div class="big"><span id="db">--</span> <small id="unit">dB</small></div>
+<div class="row">
+  <div class="card"><small>Mín</small><div id="min">--</div></div>
+  <div class="card"><small>Média (Leq)</small><div id="leq">--</div></div>
+  <div class="card"><small>Pico</small><div id="max">--</div></div>
+</div>
+<div class="card"><small>Frequência predominante</small><div id="freq">--</div></div>
+<div class="row">
+  <button id="start">Iniciar</button>
+  <button id="pause" disabled>Pausar</button>
+  <button id="reset">Zerar</button>
+</div>
+<p><small>Nível nos últimos 60 s</small></p>
+<canvas id="hist"></canvas>
+<p><small>Espectro (20 Hz a 20 kHz)</small></p>
+<canvas id="spec"></canvas>
+<p>Calibração: <b id="calv">94</b> dB
+<input type="range" id="cal" min="60" max="140" step="0.5" value="94"></p>
+<label><input type="checkbox" id="aw"> Ponderação A (dBA)</label>
+<p><small id="msg">Valores estimados. O áudio não é gravado nem enviado.</small></p>
+
+<script>
+const $ = id => document.getElementById(id);
+const NOTES = ['Dó','Dó#','Ré','Ré#','Mi','Fá','Fá#','Sol','Sol#','Lá','Lá#','Si'];
+let ctx, stream, analyser, timer, time, spectrum;
+let history = [], min, max, sum, count;
+
+function reset() {
+  history = []; min = Infinity; max = -Infinity; sum = 0; count = 0;
+  ['db','min','leq','max','freq'].forEach(id => $(id).textContent = '--');
+  drawHistory();
+}
+
+// Ganho de potência da ponderação A
+function aGain(f) {
+  const f2 = f * f;
+  const ra = (12194**2 * f2 * f2) /
+    ((f2 + 20.6**2) * Math.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194**2));
+  return ra * ra * Math.pow(10, 0.2);
+}
+
+async function start() {
+  $('start').disabled = true;
+  try {
+    if (!navigator.mediaDevices) throw new Error('Abra via HTTPS ou localhost.');
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation: false, noiseSuppression: false, autoGainControl: false
+    }});
+    await ctx.resume();
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 8192;
+    analyser.smoothingTimeConstant = 0;
+    ctx.createMediaStreamSource(stream).connect(analyser);
+    time = new Float32Array(analyser.fftSize);
+    spectrum = new Float32Array(analyser.frequencyBinCount);
+    timer = setInterval(measure, 100);
+    $('pause').disabled = false;
+    $('msg').textContent = 'Medindo. Valores estimados.';
+  } catch (e) {
+    stop();
+    $('msg').textContent = 'Erro no microfone: ' + e.message;
+  }
+}
+
+function stop() {
+  clearInterval(timer);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close();
+  stream = ctx = null;
+  $('start').disabled = false;
+  $('pause').disabled = true;
+}
+
+function measure() {
+  analyser.getFloatTimeDomainData(time);
+  analyser.getFloatFrequencyData(spectrum);
+  const binHz = ctx.sampleRate / analyser.fftSize;
+
+  let sq = 0;
+  for (const v of time) sq += v * v;
+  let level = 10 * Math.log10(sq / time.length + 1e-12) + Number($('cal').value);
+
+  let total = 0, weighted = 0, peak = -1;
+  for (let i = 1; i < spectrum.length - 1; i++) {
+    const f = i * binHz;
+    const p = Math.pow(10, spectrum[i] / 10);
+    total += p;
+    weighted += p * aGain(f);
+    if (f >= 20 && f <= 20000 && (peak < 0 || spectrum[i] > spectrum[peak])) peak = i;
+  }
+  if ($('aw').checked && total > 0) level += 10 * Math.log10(weighted / total + 1e-12);
+
+  min = Math.min(min, level);
+  max = Math.max(max, level);
+  sum += Math.pow(10, level / 10);
+  count++;
+  history.push(level);
+  if (history.length > 600) history.shift();
+
+  $('db').textContent = level.toFixed(1);
+  $('min').textContent = min.toFixed(1);
+  $('max').textContent = max.toFixed(1);
+  $('leq').textContent = (10 * Math.log10(sum / count)).toFixed(1);
+
+  if (spectrum[peak] > -90) {
+    const a = spectrum[peak-1], b = spectrum[peak], c = spectrum[peak+1];
+    const d = a - 2*b + c;
+    const shift = Number.isFinite(d) && d !== 0 ? 0.5 * (a - c) / d : 0;
+    const f = (peak + shift) * binHz;
+    const n = Math.round(12 * Math.log2(f / 440)) + 69;
+    $('freq').textContent =
+      `${f.toFixed(1)} Hz (${NOTES[((n % 12) + 12) % 12]}${Math.floor(n / 12) - 1})`;
+  } else $('freq').textContent = '--';
+
+  drawHistory();
+  drawSpectrum(binHz);
+}
+
+function setup(id) {
+  const c = $(id), r = window.devicePixelRatio || 1;
+  c.width = c.clientWidth * r; c.height = c.clientHeight * r;
+  const g = c.getContext('2d');
+  g.scale(r, r);
+  g.font = '10px sans-serif';
+  return [g, c.clientWidth, c.clientHeight];
+}
+
+function drawHistory() {
+  const [g, w, h] = setup('hist');
+  const y = v => h - Math.max(0, Math.min(140, v)) / 140 * h;
+  g.fillStyle = '#777'; g.strokeStyle = '#333';
+  for (let v = 20; v <= 120; v += 20) {
+    g.beginPath(); g.moveTo(0, y(v)); g.lineTo(w, y(v)); g.stroke();
+    g.fillText(v, 2, y(v) - 2);
+  }
+  g.strokeStyle = '#4ade80'; g.lineWidth = 2; g.beginPath();
+  history.forEach((v, i) => {
+    const x = (600 - history.length + i) / 599 * w;
+    i ? g.lineTo(x, y(v)) : g.moveTo(x, y(v));
+  });
+  g.stroke();
+}
+
+function drawSpectrum(binHz) {
+  const [g, w, h] = setup('spec');
+  const x = f => Math.log10(f / 20) / 3 * w;
+  g.strokeStyle = '#60a5fa'; g.beginPath();
+  let first = true;
+  for (let i = 1; i < spectrum.length; i++) {
+    const f = i * binHz;
+    if (f < 20 || f > 20000) continue;
+    const y = h - Math.max(0, Math.min(1, (spectrum[i] + 120) / 120)) * h;
+    first ? g.moveTo(x(f), y) : g.lineTo(x(f), y);
+    first = false;
+  }
+  g.stroke();
+  g.fillStyle = '#999';
+  [100, 1000, 10000].forEach(f => g.fillText(f < 1000 ? f : f/1000 + 'k', x(f), h - 3));
+}
+
+$('start').onclick = start;
+$('pause').onclick = () => { stop(); $('msg').textContent = 'Pausado.'; };
+$('reset').onclick = reset;
+$('cal').oninput = () => { $('calv').textContent = $('cal').value; reset(); };
+$('aw').onchange = () => { $('unit').textContent = $('aw').checked ? 'dBA' : 'dB'; reset(); };
+reset();
+</script>
+</body>
+</html>
